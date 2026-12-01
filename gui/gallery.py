@@ -257,6 +257,10 @@ def render_gallery_page(
         g_state["versions"][rel_path] = ts
         return ts
 
+    def _notify_top(msg: str, *, color: str = "indigo", timeout: int = 2000) -> None:
+        """하단 라이트박스/리터치 버튼 바를 가리지 않도록 상단 중앙에 짧게 알림을 띄운다."""
+        ui.notify(msg, color=color, position="top", close_button="✕", timeout=timeout)
+
     # ── 라이트박스 모달 ───────────────────────────────────────────
     lightbox_dialog = ui.dialog().props("maximized")
     with lightbox_dialog, ui.card().classes(
@@ -384,7 +388,7 @@ def render_gallery_page(
     def toggle_lightbox_origin() -> None:
         item = _current_lb_item()
         if item is None or not item.get("has_origin"):
-            ui.notify("대응하는 무검열 원본(_origin)이 없습니다.", color="amber")
+            _notify_top("대응하는 무검열 원본(_origin)이 없습니다.", color="amber")
             return
         g_state["lb_show_origin"] = not g_state["lb_show_origin"]
         _refresh_lightbox_view()
@@ -425,16 +429,16 @@ def render_gallery_page(
         if item is None:
             return
         if g_state.get("source", "projects") != "projects" or g_state.get("view_mode") == "misc":
-            ui.notify("즉시 재검열은 작업본(projects/) 포즈 에셋에서만 지원됩니다.", color="amber")
+            _notify_top("즉시 재검열은 작업본(projects/) 포즈 에셋에서만 지원됩니다.", color="amber")
             return
         res = await _post_api("/api/recensor", {"path": item["rel_path"], "style": g_state["censor_style"]})
         if res and res.get("ok"):
             _bump_version(item["rel_path"])
             g_state["lb_show_origin"] = False
             reload_gallery(keep_lightbox=True)
-            ui.notify(f"즉시 재검열 완료 ({g_state['censor_style']})", color="emerald")
+            _notify_top(f"즉시 재검열 완료 ({g_state['censor_style']})", color="emerald")
         else:
-            ui.notify(f"재검열 실패: {(res or {}).get('data', {})}", color="rose")
+            _notify_top(f"재검열 실패: {(res or {}).get('data', {})}", color="rose")
 
     async def action_restore_origin_current() -> None:
         item = _current_lb_item()
@@ -448,16 +452,16 @@ def render_gallery_page(
             _bump_version(item["rel_path"])
             g_state["lb_show_origin"] = False
             reload_gallery(keep_lightbox=True)
-            ui.notify("무검열 원본으로 복원 완료 (_origin 유지)", color="emerald")
+            _notify_top("무검열 원본으로 복원 완료 (_origin 유지)", color="emerald")
         else:
-            ui.notify(f"원본 복원 실패: {(res or {}).get('data', {})}", color="rose")
+            _notify_top(f"원본 복원 실패: {(res or {}).get('data', {})}", color="rose")
 
     async def action_reroll_current(*, reuse_seed: bool = False) -> None:
         item = _current_lb_item()
         if item is None:
             return
         if g_state.get("source", "projects") != "projects" or g_state.get("view_mode") == "misc":
-            ui.notify("단건 리롤은 작업본(projects/) 포즈 에셋에서만 지원됩니다.", color="amber")
+            _notify_top("단건 리롤은 작업본(projects/) 포즈 에셋에서만 지원됩니다.", color="amber")
             return
         res = await _post_api(
             "/api/reroll",
@@ -473,16 +477,16 @@ def render_gallery_page(
             job_id = res["data"].get("job", {}).get("job_id", "")
             seed_used = res["data"].get("seed_used")
             seed_msg = f" · 시드 {seed_used}" if seed_used is not None else (" · 시드 미발견(랜덤)" if reuse_seed else " · 새 시드")
-            ui.notify(f"FIFO 대기열에 단건 리롤 등록됨 ({job_id}{seed_msg})", color="indigo")
+            _notify_top(f"FIFO 대기열에 단건 리롤 등록됨 ({job_id}{seed_msg})", color="indigo")
         else:
-            ui.notify(f"리롤 등록 실패: {(res or {}).get('data', {})}", color="rose")
+            _notify_top(f"리롤 등록 실패: {(res or {}).get('data', {})}", color="rose")
 
     async def action_delete_current() -> None:
         item = _current_lb_item()
         if item is None:
             return
         if g_state.get("source", "projects") != "projects" or g_state.get("view_mode") == "misc":
-            ui.notify("휴지통 삭제는 작업본(projects/) 포즈 에셋에서만 지원됩니다.", color="amber")
+            _notify_top("휴지통 삭제는 작업본(projects/) 포즈 에셋에서만 지원됩니다.", color="amber")
             return
         res = await _post_api("/api/asset/delete", {"path": item["rel_path"]})
         if res and res.get("ok"):
@@ -495,9 +499,9 @@ def render_gallery_page(
             undo_label.set_text(f"🗑️ 휴지통 이동됨: {res['data']['filename']}")
             lightbox_dialog.close()
             reload_gallery(keep_lightbox=False)
-            ui.notify("휴지통으로 안전 이동됨 (상단 Undo 버튼으로 즉시 복원 가능)", color="amber")
+            _notify_top("휴지통으로 안전 이동됨 (상단 Undo 버튼으로 즉시 복원 가능)", color="amber")
         else:
-            ui.notify(f"삭제 실패: {(res or {}).get('data', {})}", color="rose")
+            _notify_top(f"삭제 실패: {(res or {}).get('data', {})}", color="rose")
 
     async def action_undo_last_delete() -> None:
         last_t = g_state.get("last_trash")
@@ -511,9 +515,9 @@ def render_gallery_page(
             g_state["last_trash"] = None
             undo_banner.classes(add="hidden")
             reload_gallery(keep_lightbox=False)
-            ui.notify(f"복원 완료: {last_t['filename']}", color="emerald")
+            _notify_top(f"복원 완료: {last_t['filename']}", color="emerald")
         else:
-            ui.notify("복원 실패", color="rose")
+            _notify_top("복원 실패", color="rose")
 
     def _on_key(e: Any) -> None:
         if not lightbox_dialog.value:
@@ -537,7 +541,7 @@ def render_gallery_page(
 
     def _handle_retouch_notify(e: Any) -> None:
         payload = e.args if hasattr(e, "args") and isinstance(e.args, dict) else {}
-        ui.notify(str(payload.get("msg", "")), color="rose" if payload.get("is_error") else "emerald")
+        _notify_top(str(payload.get("msg", "")), color="rose" if payload.get("is_error") else "emerald")
 
     ui.on("kiro_retouch_saved", _handle_retouch_saved)
     ui.on("kiro_retouch_notify", _handle_retouch_notify)
@@ -861,7 +865,7 @@ def render_gallery_page(
                                     {"roster": _r, "char": _c, "code": _code, "censor_style": g_state["censor_style"]},
                                 )
                                 if res and res.get("ok"):
-                                    ui.notify(f"누락 포즈 #{_code} ({_c}) 리롤 큐 등록됨", color="indigo")
+                                    _notify_top(f"누락 포즈 #{_code} ({_c}) 리롤 큐 등록됨", color="indigo")
 
                             ui.button("누락 · 생성", on_click=_enqueue_missing).props(
                                 "outline dense color=slate"
