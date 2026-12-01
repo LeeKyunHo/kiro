@@ -95,6 +95,7 @@ class AssetManager:
             else Path(__file__).resolve().parent.parent
         )
         self.projects_dir: Path = (self.base_dir / PROJECTS_DIRNAME).resolve()
+        self.dist_dir: Path = (self.base_dir / "dist" / "novelchat").resolve()
         self.rpm = RosterPathManager(self.base_dir)
 
     # ── 경로 보안 검증 ─────────────────────────────────────────────
@@ -124,6 +125,54 @@ class AssetManager:
 
     def _to_projects_rel(self, path: Path) -> str:
         return path.resolve().relative_to(self.projects_dir).as_posix()
+
+    def _to_dist_rel(self, path: Path) -> str:
+        return path.resolve().relative_to(self.dist_dir).as_posix()
+
+    def resolve_dist_safe_path(self, path_or_rel: Path | str) -> Path:
+        """dist/novelchat/ 내부 경로인지 Path Traversal 검증 후 해석한다."""
+        raw_str = str(path_or_rel or "").strip()
+        if not raw_str:
+            raise ValueError("경로가 비어 있습니다.")
+
+        raw_path = Path(raw_str)
+        if raw_path.is_absolute():
+            candidate = raw_path.resolve()
+        else:
+            norm_rel = raw_str.replace("\\", "/").lstrip("/")
+            if norm_rel.startswith("dist/novelchat/"):
+                candidate = (self.base_dir / norm_rel).resolve()
+            else:
+                candidate = (self.dist_dir / norm_rel).resolve()
+
+        if not candidate.is_relative_to(self.dist_dir) or candidate == self.dist_dir:
+            raise PermissionError(f"허용되지 않은 dist 경로 접근입니다: {path_or_rel!r}")
+        if ".origin" in candidate.parts:
+            raise PermissionError("dist _origin 백업 경로는 직접 수정/삭제할 수 없습니다.")
+        return candidate
+
+    def get_dist_origin_path(self, dist_file: Path) -> Path:
+        """dist/novelchat/{roster}/{prefix}/{file} -> dist/novelchat/.origin/{roster}/{prefix}/{file}."""
+        rel = dist_file.resolve().relative_to(self.dist_dir)
+        return (self.dist_dir / ".origin" / rel).resolve()
+
+    def find_dist_origin_file(self, dist_file: Path) -> Path | None:
+        """dist 에셋에 대응하는 _origin 백업(dist/.origin 우선, 없으면 projects/{roster}/assets/{prefix}_origin) 탐색."""
+        resolved = self.resolve_dist_safe_path(dist_file)
+        dist_orig = self.get_dist_origin_path(resolved)
+        if dist_orig.is_relative_to(self.dist_dir) and dist_orig.is_file():
+            return dist_orig
+
+        rel_parts = resolved.relative_to(self.dist_dir).parts
+        if len(rel_parts) >= 3:
+            roster_name, prefix = rel_parts[0], rel_parts[1]
+            code = _extract_pose_code(resolved.name)
+            proj_orig_dir = (self.projects_dir / roster_name / "assets" / f"{prefix}_origin").resolve()
+            if proj_orig_dir.is_relative_to(self.projects_dir) and proj_orig_dir.is_dir() and code is not None:
+                for cand in sorted(proj_orig_dir.iterdir()):
+                    if cand.is_file() and cand.suffix.lower() in _IMAGE_EXTS and _extract_pose_code(cand.name) == code:
+                        return cand.resolve()
+        return None
 
     @staticmethod
     def _ensure_not_origin_path(target: Path) -> None:
@@ -198,10 +247,37 @@ class AssetManager:
                 logger.warning("[AssetManager] 캐릭터 로드 건너뜀 (%s): %s", cfile.name, exc)
         return items
 
+    def _load_manifest_meta(self, char_dir: Path) -> dict[str, dict[str, Any]]:
+        """캐릭터 에셋 폴더의 _batch_manifest.json 에서 코드/파일명별 시드·생성시각 메타를 읽는다."""
+        manifest_file = char_dir / "_batch_manifest.json"
+        if not manifest_file.is_file():
+            return {}
+        try:
+            raw = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
+        except Exception:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for item in raw.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            code_k = str(item.get("code") or "").strip()
+            fname_k = str(item.get("output_filename") or "").strip()
+            meta = {
+                "seed": item.get("seed"),
+                "timestamp": item.get("timestamp") or raw.get("timestamp"),
+            }
+            if code_k:
+                out[code_k] = meta
+                if code_k.isdigit():
+                    out[str(int(code_k))] = meta
+            if fname_k:
+                out[fname_k] = meta
+        return out
+
     def list_character_assets(self, roster: str, prefix: str) -> list[dict[str, Any]]:
         """
         projects/{roster}/assets/{prefix}/ 의 플랫 에셋 목록을 코드 오름차순으로 반환한다.
-        각 항목은 code, code_str, label, filename, rel_path, has_origin, origin_rel_path, size_bytes, mtime 포함.
+        각 항목은 code, code_str, label, filename, rel_path, has_origin, origin_rel_path, size_bytes, mtime, seed 포함.
         """
         safe_roster = self._validate_safe_token(roster, "로스터명")
         safe_prefix = self._validate_safe_token(prefix, "캐릭터 prefix")
@@ -210,6 +286,7 @@ class AssetManager:
         if not char_dir.is_relative_to(self.projects_dir) or not char_dir.is_dir():
             return []
 
+        manifest_meta = self._load_manifest_meta(char_dir)
         name_re = re.compile(
             rf"^{re.escape(safe_prefix)}_(\d{{2,4}})(?:_(.*?))?(?:_censored)?\.(webp|png|jpg|jpeg)$",
             re.IGNORECASE,
@@ -231,6 +308,12 @@ class AssetManager:
 
             origin_file = self.find_origin_file(fpath)
             stat = fpath.stat()
+            meta = (
+                manifest_meta.get(fpath.name)
+                or manifest_meta.get(code_str)
+                or (manifest_meta.get(str(code_int)) if code_int is not None else None)
+                or {}
+            )
             items.append({
                 "code": code_int,
                 "code_str": code_str,
@@ -241,10 +324,32 @@ class AssetManager:
                 "origin_rel_path": self._to_projects_rel(origin_file) if origin_file else None,
                 "size_bytes": stat.st_size,
                 "mtime": stat.st_mtime,
+                "seed": meta.get("seed"),
+                "generated_at": meta.get("timestamp"),
             })
 
         items.sort(key=lambda it: (it["code"] is None, it["code"] if it["code"] is not None else 999999, it["filename"]))
         return items
+
+    def list_misc_assets(self, roster: str) -> list[dict[str, Any]]:
+        """레퍼런스 이미지 및 비규격 에셋 목록을 수집한다."""
+        safe_roster = self._validate_safe_token(roster, "로스터명")
+        rpaths = self.rpm.resolve_roster(safe_roster)
+        misc: list[dict[str, Any]] = []
+        if rpaths.references_dir.is_dir():
+            for fpath in sorted(rpaths.references_dir.iterdir()):
+                if not fpath.is_file() or fpath.suffix.lower() not in _IMAGE_EXTS:
+                    continue
+                stat = fpath.stat()
+                misc.append({
+                    "category": "reference",
+                    "prefix": fpath.stem,
+                    "filename": fpath.name,
+                    "rel_path": self._to_projects_rel(fpath),
+                    "size_bytes": stat.st_size,
+                    "mtime": stat.st_mtime,
+                })
+        return misc
 
     def build_gallery_matrix(
         self,
@@ -300,9 +405,111 @@ class AssetManager:
 
         return {
             "roster": rpaths.roster_name,
+            "source": "projects",
             "code_width": width,
             "poses": poses_meta,
             "characters": char_rows,
+            "misc_assets": self.list_misc_assets(safe_roster),
+        }
+
+    def list_dist_rosters(self) -> list[str]:
+        """dist/novelchat/ 하위 내보내기 로스터 목록을 반환한다."""
+        if not self.dist_dir.is_dir():
+            return []
+        return sorted(
+            d.name
+            for d in self.dist_dir.iterdir()
+            if d.is_dir() and not d.name.startswith(".") and not d.name.endswith("_removed_nsfw")
+        )
+
+    def build_dist_gallery_matrix(
+        self,
+        roster: str,
+        *,
+        char_filter: str | None = None,
+    ) -> dict[str, Any]:
+        """dist/novelchat/{roster}/{prefix}/ 내보내기 에셋을 갤러리 매트릭스 스키마로 조립한다."""
+        safe_roster = self._validate_safe_token(roster, "로스터명")
+        roster_dir = (self.dist_dir / safe_roster).resolve()
+        if not roster_dir.is_relative_to(self.dist_dir) or not roster_dir.is_dir():
+            return {"roster": safe_roster, "source": "dist", "code_width": 3, "poses": [], "characters": [], "misc_assets": []}
+
+        # 캐릭터 메타 보강 (projects/{roster}/characters 있으면 이름 매칭)
+        char_name_map: dict[str, str] = {}
+        try:
+            for ch in self.list_characters(safe_roster):
+                char_name_map[ch["prefix"]] = ch["name"]
+        except Exception:
+            pass
+
+        clean_f = char_filter.strip().lower() if char_filter else None
+        char_rows: list[dict[str, Any]] = []
+        pose_map: dict[int, dict[str, Any]] = {}
+
+        for pdir in sorted(d for d in roster_dir.iterdir() if d.is_dir() and not d.name.startswith(".")):
+            prefix = pdir.name
+            c_name = char_name_map.get(prefix, prefix)
+            if clean_f and prefix.lower() != clean_f and c_name.lower() != clean_f:
+                continue
+            assets: list[dict[str, Any]] = []
+            assets_by_code: dict[str, dict[str, Any]] = {}
+            for fpath in sorted(pdir.iterdir()):
+                if not fpath.is_file() or fpath.suffix.lower() not in _IMAGE_EXTS:
+                    continue
+                if fpath.name.startswith("."):
+                    continue
+                m = re.match(r"^(.+)_(\d+)\.[^.]+$", fpath.name)
+                label = m.group(1) if m else fpath.stem
+                code_str = m.group(2) if m else ""
+                code_int = int(code_str) if code_str.isdigit() else _extract_pose_code(fpath.name)
+                if code_int is not None and not code_str:
+                    code_str = f"{code_int:03d}"
+
+                origin_file = self.find_dist_origin_file(fpath)
+                stat = fpath.stat()
+                item = {
+                    "code": code_int,
+                    "code_str": code_str,
+                    "label": label,
+                    "filename": fpath.name,
+                    "rel_path": self._to_dist_rel(fpath),
+                    "has_origin": origin_file is not None,
+                    "origin_rel_path": str(origin_file) if origin_file else None,
+                    "size_bytes": stat.st_size,
+                    "mtime": stat.st_mtime,
+                    "seed": None,
+                    "generated_at": None,
+                }
+                assets.append(item)
+                if code_str:
+                    assets_by_code[code_str] = item
+                if code_int is not None and code_int not in pose_map:
+                    pose_map[code_int] = {
+                        "code": code_int,
+                        "code_str": code_str,
+                        "label": label,
+                        "section": "poses" if code_int < 40 else ("event_random" if code_int >= 200 else "h_scenes"),
+                        "required_outfit": None,
+                    }
+            assets.sort(key=lambda it: (it["code"] is None, it["code"] if it["code"] is not None else 999999, it["filename"]))
+            char_rows.append({
+                "name": c_name,
+                "prefix": prefix,
+                "gender": "female",
+                "expected_count": len(assets),
+                "total_assets": len(assets),
+                "origin_count": sum(1 for a in assets if a["has_origin"]),
+                "assets_by_code": assets_by_code,
+                "assets": assets,
+            })
+
+        return {
+            "roster": safe_roster,
+            "source": "dist",
+            "code_width": 3,
+            "poses": [pose_map[k] for k in sorted(pose_map)],
+            "characters": char_rows,
+            "misc_assets": [],
         }
 
     # ── 안전 휴지통 삭제 & Undo 복원 ───────────────────────────────
@@ -456,6 +663,49 @@ class AssetManager:
 
     # ── 리터치 Base64 이미지 원자적 저장 ───────────────────────────
 
+    def _decode_and_write_image(
+        self,
+        target: Path,
+        image_base64: str,
+        *,
+        quality: int = 95,
+        max_bytes: int | None = None,
+    ) -> tuple[int, int]:
+        """Base64 이미지 데이터를 디코딩해 대상 파일에 원자적으로 저장한다."""
+        raw_b64 = (image_base64 or "").strip()
+        if not raw_b64:
+            raise ValueError("이미지 Base64 데이터가 비어 있습니다.")
+        if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+
+        try:
+            raw_bytes = base64.b64decode(raw_b64, validate=False)
+            with Image.open(io.BytesIO(raw_bytes)) as opened:
+                img_rgb = opened.convert("RGB")
+        except Exception as exc:
+            raise ValueError(f"유효하지 않은 Base64 이미지 데이터입니다: {exc}") from exc
+
+        ext = target.suffix.lower()
+        tmp_dst = target.with_name(f".{target.stem}_{uuid.uuid4().hex[:8]}.tmp{target.suffix or '.webp'}")
+        try:
+            if ext == ".png":
+                img_rgb.save(tmp_dst, "PNG", optimize=True)
+            elif ext in (".jpg", ".jpeg"):
+                img_rgb.save(tmp_dst, "JPEG", quality=int(quality), subsampling=0)
+            else:
+                q_list = [int(quality)]
+                if max_bytes is not None:
+                    q_list = [min(int(quality), 92), 85, 78, 70]
+                for q in q_list:
+                    img_rgb.save(tmp_dst, "WEBP", quality=q, method=4)
+                    if max_bytes is None or tmp_dst.stat().st_size <= max_bytes:
+                        break
+            _atomic_replace_with_retry(tmp_dst, target)
+        finally:
+            if tmp_dst.exists():
+                tmp_dst.unlink(missing_ok=True)
+        return img_rgb.width, img_rgb.height
+
     def save_retouched_image(
         self,
         file_path: Path | str,
@@ -473,19 +723,6 @@ class AssetManager:
         if not target.is_file():
             raise FileNotFoundError(f"리터치 대상 에셋 파일을 찾을 수 없습니다: {file_path}")
 
-        raw_b64 = (image_base64 or "").strip()
-        if not raw_b64:
-            raise ValueError("이미지 Base64 데이터가 비어 있습니다.")
-        if "," in raw_b64 and raw_b64.lower().startswith("data:"):
-            raw_b64 = raw_b64.split(",", 1)[1]
-
-        try:
-            raw_bytes = base64.b64decode(raw_b64, validate=False)
-            with Image.open(io.BytesIO(raw_bytes)) as opened:
-                img_rgb = opened.convert("RGB")
-        except Exception as exc:
-            raise ValueError(f"유효하지 않은 Base64 이미지 데이터입니다: {exc}") from exc
-
         # 최초 리터치 시 _origin 백업이 없다면 현재 원본을 선제 복사 보존
         origin_path = self.get_origin_path(target).resolve()
         if not origin_path.is_relative_to(self.projects_dir):
@@ -495,28 +732,56 @@ class AssetManager:
             _atomic_copy_file(target, origin_path)
             origin_backed_up = True
 
-        # 대상 경로에 WebP(quality=95)로 임시 저장 후 원자 교체
-        ext = target.suffix.lower()
-        tmp_dst = target.with_name(f".{target.stem}_{uuid.uuid4().hex[:8]}.tmp{target.suffix or '.webp'}")
-        try:
-            if ext == ".png":
-                img_rgb.save(tmp_dst, "PNG", optimize=True)
-            elif ext in (".jpg", ".jpeg"):
-                img_rgb.save(tmp_dst, "JPEG", quality=int(quality), subsampling=0)
-            else:
-                img_rgb.save(tmp_dst, "WEBP", quality=int(quality))
-            _atomic_replace_with_retry(tmp_dst, target)
-        finally:
-            if tmp_dst.exists():
-                tmp_dst.unlink(missing_ok=True)
-
+        w, h = self._decode_and_write_image(target, image_base64, quality=quality)
         return {
             "success": True,
             "rel_path": self._to_projects_rel(target),
             "origin_rel_path": self._to_projects_rel(origin_path),
             "origin_backed_up": origin_backed_up,
-            "width": img_rgb.width,
-            "height": img_rgb.height,
+            "width": w,
+            "height": h,
+        }
+
+    def save_dist_retouched_image(
+        self,
+        file_path: Path | str,
+        image_base64: str,
+        *,
+        quality: int = 92,
+    ) -> dict[str, Any]:
+        """dist/novelchat/ 에셋 리터치 저장 (최초 시 .origin 선제 백업 + 5MB 이하 WebP)."""
+        target = self.resolve_dist_safe_path(file_path)
+        if not target.is_file():
+            raise FileNotFoundError(f"리터치 대상 dist 파일을 찾을 수 없습니다: {file_path}")
+
+        dist_orig = self.get_dist_origin_path(target)
+        origin_backed_up = False
+        if not dist_orig.is_file():
+            existing_orig = self.find_dist_origin_file(target)
+            _atomic_copy_file(existing_orig or target, dist_orig)
+            origin_backed_up = True
+
+        w, h = self._decode_and_write_image(target, image_base64, quality=quality, max_bytes=5 * 1024 * 1024)
+        return {
+            "success": True,
+            "source": "dist",
+            "rel_path": self._to_dist_rel(target),
+            "origin_backed_up": origin_backed_up,
+            "width": w,
+            "height": h,
+        }
+
+    def restore_dist_from_origin(self, file_path: Path | str) -> dict[str, Any]:
+        """dist/ 에셋을 대응하는 _origin 백업에서 복원한다."""
+        target = self.resolve_dist_safe_path(file_path)
+        origin_file = self.find_dist_origin_file(target)
+        if origin_file is None or not origin_file.is_file():
+            raise FileNotFoundError(f"대응하는 무검열 원본(_origin) 파일이 없습니다: {file_path}")
+        _atomic_copy_file(origin_file, target)
+        return {
+            "success": True,
+            "source": "dist",
+            "rel_path": self._to_dist_rel(target),
         }
 
 

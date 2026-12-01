@@ -14,6 +14,7 @@ from gui.gallery import (
     filter_gallery_matrix_by_section,
     pick_default_character,
     render_gallery_page,
+    sort_gallery_items,
 )
 from gui.job_manager import GlobalJobManager, JobExecutionContext, global_job_manager
 from gui.mobile_viewer import generate_mobile_viewer_html, register_mobile_viewer_route
@@ -86,4 +87,5 @@ __all__ = [
     "render_gallery_page",
     "resolve_gui_mode_and_codes",
     "save_gui_settings",
+    "sort_gallery_items",
 ]

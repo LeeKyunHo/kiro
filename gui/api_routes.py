@@ -53,6 +53,7 @@ async def require_write_auth(request: Request) -> None:
 class PathRequest(BaseModel):
     path: str | None = None
     rel_path: str | None = None
+    source: str = "projects"
 
     def resolved_path_input(self) -> str:
         val = (self.path or self.rel_path or "").strip()
@@ -90,6 +91,7 @@ class RerollRequest(BaseModel):
     max_retries: int = 3
     naming: str = "hybrid"
     seed: int | None = None
+    reuse_seed: bool = False
     mock: bool = False
     no_ref: bool = False
     steps: int | None = None
@@ -126,34 +128,59 @@ def create_api_router(
 
     # 1. 로스터 목록 & 갤러리 에셋 매트릭스
     @router.get("/rosters")
-    async def api_list_rosters() -> dict[str, Any]:
-        rosters = assets.list_rosters()
-        return {"rosters": rosters, "count": len(rosters)}
+    async def api_list_rosters(
+        source: str = Query("projects", description="에셋 소스 (projects | dist)"),
+    ) -> dict[str, Any]:
+        src = (source or "projects").strip().lower()
+        if src == "dist":
+            rosters = assets.list_dist_rosters()
+        elif src == "projects":
+            rosters = assets.list_rosters()
+        else:
+            raise HTTPException(status_code=400, detail=f"지원하지 않는 source 입니다: {source}")
+        return {"rosters": rosters, "count": len(rosters), "source": src}
 
     @router.get("/gallery/assets")
     async def api_gallery_assets(
         roster: str = Query(..., description="조회할 로스터명"),
         char: str | None = Query(None, description="특정 캐릭터 필터 (선택)"),
+        source: str = Query("projects", description="에셋 소스 (projects | dist)"),
     ) -> dict[str, Any]:
+        src = (source or "projects").strip().lower()
         try:
-            return assets.build_gallery_matrix(roster, char_filter=char)
+            if src == "dist":
+                return assets.build_dist_gallery_matrix(roster, char_filter=char)
+            if src == "projects":
+                return assets.build_gallery_matrix(roster, char_filter=char)
+            raise ValueError(f"지원하지 않는 source 입니다: {source}")
         except Exception as exc:
             raise _translate_fs_error(exc) from exc
 
     # 2. 현재 이미지 또는 origin=1 무검열 원본 이미지 서빙 (Path Traversal 차단 + 버전별 스마트 캐시)
     @router.get("/image")
     async def api_get_image(
-        path: str = Query(..., description="projects/ 기준 상대경로 또는 절대경로"),
+        path: str = Query(..., description="projects/ 또는 dist/novelchat/ 기준 상대경로 또는 절대경로"),
         origin: int = Query(0, description="1 지정 시 _origin 무검열 원본 반환"),
         t: int | None = Query(None, description="캐시 버스팅 타임스탬프 버전 (지정 시 브라우저 캐시 허용)"),
+        source: str = Query("projects", description="에셋 소스 (projects | dist)"),
     ) -> FileResponse:
+        src = (source or "projects").strip().lower()
         try:
-            target = assets.resolve_safe_path(path)
+            if src == "dist":
+                target = assets.resolve_dist_safe_path(path)
+            elif src == "projects":
+                target = assets.resolve_safe_path(path)
+            else:
+                raise ValueError(f"지원하지 않는 source 입니다: {source}")
         except Exception as exc:
             raise _translate_fs_error(exc) from exc
 
         if origin == 1:
-            origin_file = assets.find_origin_file(target)
+            origin_file = (
+                assets.find_dist_origin_file(target)
+                if src == "dist"
+                else assets.find_origin_file(target)
+            )
             if origin_file is None or not origin_file.is_file():
                 raise HTTPException(status_code=404, detail=f"무검열 원본(_origin) 파일이 없습니다: {path}")
             serve_path = origin_file
@@ -175,8 +202,13 @@ def create_api_router(
     # 3. 무검열 원본 1클릭 복원
     @router.post("/restore_origin", dependencies=write_deps)
     async def api_restore_origin(req: PathRequest) -> dict[str, Any]:
+        src = (req.source or "projects").strip().lower()
         try:
-            return assets.restore_from_origin(req.resolved_path_input())
+            if src == "dist":
+                return assets.restore_dist_from_origin(req.resolved_path_input())
+            if src == "projects":
+                return assets.restore_from_origin(req.resolved_path_input())
+            raise ValueError(f"지원하지 않는 source 입니다: {req.source}")
         except Exception as exc:
             raise _translate_fs_error(exc) from exc
 
@@ -241,12 +273,21 @@ def create_api_router(
     # 5. 인라인 리터치 캔버스 Base64 저장
     @router.post("/retouch/save", dependencies=write_deps)
     async def api_retouch_save(req: RetouchSaveRequest) -> dict[str, Any]:
+        src = (req.source or "projects").strip().lower()
         try:
-            return assets.save_retouched_image(
-                req.resolved_path_input(),
-                req.image_base64,
-                quality=req.quality,
-            )
+            if src == "dist":
+                return assets.save_dist_retouched_image(
+                    req.resolved_path_input(),
+                    req.image_base64,
+                    quality=min(req.quality, 92) if req.quality else 92,
+                )
+            if src == "projects":
+                return assets.save_retouched_image(
+                    req.resolved_path_input(),
+                    req.image_base64,
+                    quality=req.quality,
+                )
+            raise ValueError(f"지원하지 않는 source 입니다: {req.source}")
         except Exception as exc:
             raise _translate_fs_error(exc) from exc
 
@@ -266,11 +307,36 @@ def create_api_router(
             raise _translate_fs_error(exc) from exc
 
     # 7. FIFO 작업 큐: 단건 리롤 등록, 큐 상태 조회, 개별 작업 취소
+    def _lookup_golden_seed(roster_name: str, char_token: str, code_val: str | int) -> int | None:
+        code_raw = str(code_val).strip()
+        code_candidates = {code_raw}
+        if code_raw.isdigit():
+            code_candidates.add(code_raw.zfill(3))
+        matched_prefix = char_token
+        try:
+            for ch in assets.list_characters(roster_name):
+                pref = str(ch.get("prefix", ""))
+                cname = str(ch.get("name", ""))
+                if char_token.lower() in {pref.lower(), cname.lower()}:
+                    matched_prefix = pref
+                    break
+            for item in assets.list_character_assets(roster_name, matched_prefix):
+                if str(item.get("code_str", "")) in code_candidates or str(item.get("code", "")) in code_candidates:
+                    seed_val = item.get("seed")
+                    if seed_val is not None:
+                        return int(seed_val)
+        except Exception:
+            return None
+        return None
+
     @router.post("/reroll", dependencies=write_deps)
     async def api_reroll(req: RerollRequest) -> dict[str, Any]:
         try:
             safe_roster = assets._validate_safe_token(req.roster, "로스터명")
             safe_char = assets._validate_safe_token(req.char, "캐릭터명")
+            seed_to_use = req.seed
+            if req.reuse_seed and seed_to_use is None:
+                seed_to_use = _lookup_golden_seed(safe_roster, safe_char, req.code)
             job = jobs.enqueue_reroll(
                 resolved_base,
                 safe_roster,
@@ -283,7 +349,7 @@ def create_api_router(
                     "strict_censor_qc": req.strict_censor_qc,
                     "max_retries": req.max_retries,
                     "naming": req.naming,
-                    "seed": req.seed,
+                    "seed": seed_to_use,
                     "mock": req.mock,
                     "no_ref": req.no_ref,
                     "steps": req.steps,
@@ -294,7 +360,7 @@ def create_api_router(
                 },
                 executor=reroll_executor,
             )
-            return {"success": True, "job": job}
+            return {"success": True, "job": job, "seed_used": seed_to_use}
         except Exception as exc:
             raise _translate_fs_error(exc) from exc
 

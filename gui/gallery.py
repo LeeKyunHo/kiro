@@ -57,15 +57,50 @@ def build_image_api_url(
     *,
     origin: bool = False,
     version: int | None = None,
+    source: str = "projects",
 ) -> str:
-    """Wave P4-A /api/image 엔드포인트 URL 을 생성한다 (캐시 버스팅 지원)."""
+    """Wave P4-A /api/image 엔드포인트 URL 을 생성한다 (캐시 버스팅 및 source 구분 지원)."""
     q_path = urllib.parse.quote(rel_path, safe="/")
     params = [f"path={q_path}"]
     if origin:
         params.append("origin=1")
     if version is not None:
         params.append(f"t={int(version)}")
+    src = (source or "projects").strip().lower()
+    if src != "projects":
+        params.append(f"source={urllib.parse.quote(src, safe='')}")
     return "/api/image?" + "&".join(params)
+
+
+def sort_gallery_items(
+    items: list[dict[str, Any]],
+    sort_mode: str = "code_asc",
+) -> list[dict[str, Any]]:
+    """갤러리 평면 에셋 리스트를 번호순(code_asc) 또는 최신순(mtime_desc)으로 정렬한다."""
+    mode = (sort_mode or "code_asc").strip().lower()
+    if mode == "mtime_desc":
+        return sorted(
+            items,
+            key=lambda x: (
+                -float(x.get("mtime") or 0.0),
+                str(x.get("prefix") or ""),
+                str(x.get("code_str") or ""),
+                str(x.get("filename") or ""),
+            ),
+        )
+
+    def _code_key(it: dict[str, Any]) -> tuple[int, str]:
+        raw = str(it.get("code_str") or it.get("code") or "").strip()
+        return (int(raw), raw) if raw.isdigit() else (999999, raw)
+
+    return sorted(
+        items,
+        key=lambda x: (
+            str(x.get("prefix") or ""),
+            _code_key(x),
+            str(x.get("filename") or ""),
+        ),
+    )
 
 
 def pick_default_character(characters: list[dict[str, Any]]) -> str:
@@ -186,8 +221,10 @@ def render_gallery_page(
     ui.add_body_html(RETOUCH_EDITOR_HTML + "\n" + retouch_script)
 
     g_state: dict[str, Any] = {
+        "source": "projects",  # "projects" | "dist"
         "roster": default_roster,
-        "view_mode": "grid",  # "grid" | "matrix"
+        "view_mode": "grid",  # "grid" | "matrix" | "misc"
+        "sort_mode": "code_asc",  # "code_asc" | "mtime_desc"
         "section": "all",
         "char_filter": "",    # 빈 문자열이면 로스터의 첫 번째 보유 캐릭터 자동 선택
         "censor_style": "white_silhouette",
@@ -233,8 +270,10 @@ def render_gallery_page(
 
         with ui.row().classes("w-full flex-1 items-center justify-center gap-4 overflow-hidden my-2"):
             ui.button("◀", on_click=lambda: step_lightbox(-1)).props("round outline").classes("text-lg")
-            lb_image = ui.image("").props("fit=contain").classes("max-h-[72vh] max-w-[78vw] rounded-lg shadow-2xl")
+            lb_image = ui.image("").props("fit=contain").classes("max-h-[68vh] max-w-[78vw] rounded-lg shadow-2xl")
             ui.button("▶", on_click=lambda: step_lightbox(1)).props("round outline").classes("text-lg")
+
+        lb_meta_label = ui.label("").classes("w-full text-center text-[11px] font-mono text-slate-400 pb-1")
 
         with ui.row().classes("w-full items-center justify-center gap-2 flex-wrap border-t border-slate-800 pt-3"):
             lb_toggle_origin_btn = ui.button(
@@ -243,16 +282,19 @@ def render_gallery_page(
             ui.button("✏️ 인라인 리터치", on_click=lambda: open_lightbox_retouch()).props(
                 "dense color=emerald"
             ).classes("text-xs")
-            ui.button("🛡️ 즉시 재검열", on_click=lambda: action_recensor_current()).props(
+            lb_recensor_btn = ui.button("🛡️ 즉시 재검열", on_click=lambda: action_recensor_current()).props(
                 "outline dense color=indigo"
             ).classes("text-xs")
-            ui.button("🔄 원본 복원", on_click=lambda: action_restore_origin_current()).props(
+            lb_restore_btn = ui.button("🔄 원본 복원", on_click=lambda: action_restore_origin_current()).props(
                 "outline dense color=amber"
             ).classes("text-xs")
-            ui.button("🎲 단건 리롤", on_click=lambda: action_reroll_current()).props(
-                "outline dense color=purple"
-            ).classes("text-xs")
-            ui.button("🗑️ 휴지통 삭제", on_click=lambda: action_delete_current()).props(
+            lb_reroll_seed_btn = ui.button(
+                "🔒 시드 고정 리롤", on_click=lambda: action_reroll_current(reuse_seed=True)
+            ).props("outline dense color=cyan").classes("text-xs")
+            lb_reroll_new_btn = ui.button(
+                "🎲 새 시드 리롤", on_click=lambda: action_reroll_current(reuse_seed=False)
+            ).props("outline dense color=purple").classes("text-xs")
+            lb_delete_btn = ui.button("🗑️ 휴지통 삭제", on_click=lambda: action_delete_current()).props(
                 "outline dense color=rose"
             ).classes("text-xs")
 
@@ -268,11 +310,15 @@ def render_gallery_page(
         if item is None:
             lightbox_dialog.close()
             return
+        src = g_state.get("source", "projects")
         show_orig = bool(g_state["lb_show_origin"] and item.get("has_origin"))
         ver = _version_for(item["rel_path"], item.get("mtime"))
-        lb_image.set_source(build_image_api_url(item["rel_path"], origin=show_orig, version=ver))
+        lb_image.set_source(build_image_api_url(item["rel_path"], origin=show_orig, version=ver, source=src))
+        title_prefix = item.get("prefix") or item.get("category") or src
+        code_txt = f" #{item.get('code_str')}" if item.get("code_str") else ""
+        pose_txt = item.get("pose_label") or item.get("filename", "")
         lb_title.set_text(
-            f"[{item['prefix']}] #{item.get('code_str', '')} {item.get('pose_label', '')} "
+            f"[{title_prefix}]{code_txt} {pose_txt} "
             f"({g_state['lb_index'] + 1}/{len(g_state['flat_items'])})"
         )
         if show_orig:
@@ -281,7 +327,43 @@ def render_gallery_page(
         else:
             lb_origin_badge.set_text("현재 에셋" + (" (_origin 보유)" if item.get("has_origin") else ""))
             lb_origin_badge.props("color=indigo")
+
+        meta_parts: list[str] = [f"소스: {src}"]
+        if item.get("seed") is not None:
+            meta_parts.append(f"🌱 골든 시드: {item['seed']}")
+        if item.get("generated_at"):
+            meta_parts.append(f"🕒 {item['generated_at']}")
+        if item.get("nsfw_required") is True:
+            meta_parts.append("🔞 NSFW")
+        elif item.get("nsfw_required") is False and src == "dist":
+            meta_parts.append("🌿 SAFE")
+        if item.get("size_bytes"):
+            meta_parts.append(f"{float(item['size_bytes']) / 1024:.1f}KB")
+        meta_parts.append(f"파일: {item.get('filename', '')}")
+        meta_parts.append("단축키: ←/→ 이동 · Space 원본비교 · Esc 닫기")
+        lb_meta_label.set_text(" | ".join(meta_parts))
+
+        is_projects_pose = (src == "projects" and g_state.get("view_mode") != "misc")
         lb_toggle_origin_btn.set_enabled(bool(item.get("has_origin")))
+        lb_restore_btn.set_enabled(bool(item.get("has_origin")))
+        lb_recensor_btn.set_enabled(is_projects_pose)
+        lb_reroll_seed_btn.set_enabled(is_projects_pose)
+        lb_reroll_new_btn.set_enabled(is_projects_pose)
+        lb_delete_btn.set_enabled(is_projects_pose)
+
+        # 인접 2장(이전/다음) 브라우저 프리로딩으로 슬라이드 지연 최소화
+        items = g_state["flat_items"]
+        total = len(items)
+        if total > 1:
+            idx = g_state["lb_index"]
+            preload_urls: list[str] = []
+            for offset in (-1, 1):
+                nb = items[(idx + offset) % total]
+                nb_ver = _version_for(nb["rel_path"], nb.get("mtime"))
+                preload_urls.append(build_image_api_url(nb["rel_path"], version=nb_ver, source=src))
+            ui.run_javascript(
+                f"(() => {{ for (const u of {json.dumps(preload_urls)}) {{ const im = new Image(); im.src = u; }} }})();"
+            )
 
     def open_lightbox_at(idx: int) -> None:
         if not (0 <= idx < len(g_state["flat_items"])):
@@ -311,10 +393,14 @@ def render_gallery_page(
         item = _current_lb_item()
         if item is None:
             return
-        title = f"{item['prefix']} #{item.get('code_str', '')} {item.get('pose_label', '')}"
+        src = g_state.get("source", "projects")
+        title_prefix = item.get("prefix") or item.get("category") or src
+        code_txt = f" #{item.get('code_str')}" if item.get("code_str") else ""
+        pose_txt = item.get("pose_label") or item.get("filename", "")
+        title = f"{title_prefix}{code_txt} {pose_txt}"
         ui.run_javascript(
             f"window.openKiroRetouchEditor({json.dumps(item['rel_path'])}, "
-            f"{json.dumps(title)}, {json.dumps(bool(item.get('has_origin')))});"
+            f"{json.dumps(title)}, {json.dumps(bool(item.get('has_origin')))}, {json.dumps(src)});"
         )
 
     async def _post_api(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -338,6 +424,9 @@ def render_gallery_page(
         item = _current_lb_item()
         if item is None:
             return
+        if g_state.get("source", "projects") != "projects" or g_state.get("view_mode") == "misc":
+            ui.notify("즉시 재검열은 작업본(projects/) 포즈 에셋에서만 지원됩니다.", color="amber")
+            return
         res = await _post_api("/api/recensor", {"path": item["rel_path"], "style": g_state["censor_style"]})
         if res and res.get("ok"):
             _bump_version(item["rel_path"])
@@ -351,7 +440,10 @@ def render_gallery_page(
         item = _current_lb_item()
         if item is None:
             return
-        res = await _post_api("/api/restore_origin", {"path": item["rel_path"]})
+        res = await _post_api(
+            "/api/restore_origin",
+            {"path": item["rel_path"], "source": g_state.get("source", "projects")},
+        )
         if res and res.get("ok"):
             _bump_version(item["rel_path"])
             g_state["lb_show_origin"] = False
@@ -360,9 +452,12 @@ def render_gallery_page(
         else:
             ui.notify(f"원본 복원 실패: {(res or {}).get('data', {})}", color="rose")
 
-    async def action_reroll_current() -> None:
+    async def action_reroll_current(*, reuse_seed: bool = False) -> None:
         item = _current_lb_item()
         if item is None:
+            return
+        if g_state.get("source", "projects") != "projects" or g_state.get("view_mode") == "misc":
+            ui.notify("단건 리롤은 작업본(projects/) 포즈 에셋에서만 지원됩니다.", color="amber")
             return
         res = await _post_api(
             "/api/reroll",
@@ -371,17 +466,23 @@ def render_gallery_page(
                 "char": item["char_name"],
                 "code": item["code_str"],
                 "censor_style": g_state["censor_style"],
+                "reuse_seed": reuse_seed,
             },
         )
         if res and res.get("ok"):
             job_id = res["data"].get("job", {}).get("job_id", "")
-            ui.notify(f"FIFO 대기열에 단건 리롤 등록됨 ({job_id})", color="indigo")
+            seed_used = res["data"].get("seed_used")
+            seed_msg = f" · 시드 {seed_used}" if seed_used is not None else (" · 시드 미발견(랜덤)" if reuse_seed else " · 새 시드")
+            ui.notify(f"FIFO 대기열에 단건 리롤 등록됨 ({job_id}{seed_msg})", color="indigo")
         else:
             ui.notify(f"리롤 등록 실패: {(res or {}).get('data', {})}", color="rose")
 
     async def action_delete_current() -> None:
         item = _current_lb_item()
         if item is None:
+            return
+        if g_state.get("source", "projects") != "projects" or g_state.get("view_mode") == "misc":
+            ui.notify("휴지통 삭제는 작업본(projects/) 포즈 에셋에서만 지원됩니다.", color="amber")
             return
         res = await _post_api("/api/asset/delete", {"path": item["rel_path"]})
         if res and res.get("ok"):
@@ -448,36 +549,48 @@ def render_gallery_page(
         ):
             with ui.row().classes("items-center gap-2.5 flex-wrap"):
                 ui.label("🖼️ 갤러리 필터").classes("text-sm font-bold text-indigo-300 mr-1")
+                source_sel = ui.select(
+                    label="소스",
+                    options={"projects": "작업본 (projects/)", "dist": "배포본 (dist/)"},
+                    value=g_state["source"],
+                    on_change=lambda e: on_filter_change("source", e.value),
+                ).props("dense outlined dark options-dense").classes("w-40 text-xs")
                 roster_sel = ui.select(
                     label="로스터",
                     options=available_rosters,
                     value=g_state["roster"],
                     on_change=lambda e: on_filter_change("roster", e.value),
-                ).props("dense outlined dark options-dense").classes("w-40 text-xs")
+                ).props("dense outlined dark options-dense").classes("w-36 text-xs")
                 char_sel = ui.select(
                     label="캐릭터",
                     options={"all": "전체 캐릭터"},
                     value="all",
                     on_change=lambda e: on_filter_change("char_filter", e.value),
-                ).props("dense outlined dark options-dense").classes("w-48 text-xs")
+                ).props("dense outlined dark options-dense").classes("w-44 text-xs")
                 section_sel = ui.select(
                     label="V2 포즈 섹션",
                     options=V2_SECTION_LABELS,
                     value="all",
                     on_change=lambda e: on_filter_change("section", e.value),
-                ).props("dense outlined dark options-dense").classes("w-48 text-xs")
+                ).props("dense outlined dark options-dense").classes("w-44 text-xs")
+                sort_sel = ui.select(
+                    label="정렬",
+                    options={"code_asc": "🔢 번호순", "mtime_desc": "🕒 최신순 (NEW)"},
+                    value=g_state["sort_mode"],
+                    on_change=lambda e: on_filter_change("sort_mode", e.value),
+                ).props("dense outlined dark options-dense").classes("w-36 text-xs")
                 ui.select(
                     label="재검열 스타일",
                     options=censor_style_choices,
                     value=g_state["censor_style"],
                     on_change=lambda e: g_state.__setitem__("censor_style", str(e.value)),
-                ).props("dense outlined dark options-dense").classes("w-40 text-xs")
+                ).props("dense outlined dark options-dense").classes("w-36 text-xs")
 
             with ui.row().classes("items-center gap-2 flex-wrap"):
                 summary_label = ui.label("").classes("text-xs text-slate-300 font-mono mr-1")
                 stream_badge = ui.badge("준비 중", color="slate").classes("text-xs font-mono")
-                ui.toggle(
-                    {"grid": "그리드 뷰", "matrix": "매트릭스 비교"},
+                view_toggle = ui.toggle(
+                    {"grid": "그리드 뷰", "matrix": "매트릭스 비교", "misc": "레퍼런스·기타"},
                     value="grid",
                     on_change=lambda e: on_filter_change("view_mode", e.value),
                 ).props("dense dark").classes("text-xs")
@@ -506,7 +619,30 @@ def render_gallery_page(
         if g_state.get(key) == val:
             return
         g_state[key] = val
-        if key == "roster":
+        if key == "source":
+            src = str(val or "projects").strip().lower()
+            src_rosters = assets.list_dist_rosters() if src == "dist" else assets.list_rosters()
+            if src == "projects" and not src_rosters:
+                src_rosters = ["dark_generals"]
+            new_roster = (
+                g_state["roster"]
+                if g_state["roster"] in src_rosters
+                else (src_rosters[0] if src_rosters else "")
+            )
+            g_state["roster"] = new_roster
+            g_state["char_filter"] = ""
+            _suppress_filter_event["active"] = True
+            try:
+                roster_sel.options = src_rosters or ["(없음)"]
+                roster_sel.value = new_roster or "(없음)"
+                roster_sel.update()
+                if src == "dist" and g_state["view_mode"] == "misc":
+                    g_state["view_mode"] = "grid"
+                    view_toggle.value = "grid"
+                    view_toggle.update()
+            finally:
+                _suppress_filter_event["active"] = False
+        elif key == "roster":
             # 로스터 변경 시 해당 로스터의 첫 번째 캐릭터로 자동 리셋 (전체 이미지 동시 로딩 방지)
             g_state["char_filter"] = ""
         reload_gallery(keep_lightbox=False)
@@ -515,12 +651,19 @@ def render_gallery_page(
         _cancel_chunk_timer()
         g_state["render_seq"] += 1
         my_seq = g_state["render_seq"]
+        src = g_state.get("source", "projects")
+        roster_name = g_state.get("roster", "")
 
         try:
-            matrix = assets.build_gallery_matrix(g_state["roster"])
+            if not roster_name or roster_name == "(없음)":
+                matrix = {"roster": roster_name, "source": src, "poses": [], "characters": [], "misc_assets": []}
+            elif src == "dist":
+                matrix = assets.build_dist_gallery_matrix(roster_name)
+            else:
+                matrix = assets.build_gallery_matrix(roster_name)
         except Exception as exc:
-            logger.error("[Gallery] 매트릭스 로드 실패: %s", exc)
-            matrix = {"roster": g_state["roster"], "poses": [], "characters": []}
+            logger.error("[Gallery] 매트릭스 로드 실패 (%s/%s): %s", src, roster_name, exc)
+            matrix = {"roster": roster_name, "source": src, "poses": [], "characters": [], "misc_assets": []}
         g_state["matrix"] = matrix
 
         all_chars = matrix.get("characters", [])
@@ -550,6 +693,19 @@ def render_gallery_page(
         finally:
             _suppress_filter_event["active"] = False
 
+        if g_state["view_mode"] == "misc":
+            misc_items = sort_gallery_items(list(matrix.get("misc_assets", [])), g_state["sort_mode"])
+            g_state["flat_items"] = misc_items
+            summary_label.set_text(
+                f"소스: {src} | 로스터: {roster_name} | 레퍼런스·기타 에셋 {len(misc_items)}장"
+            )
+            content_container.clear()
+            with content_container:
+                _render_grid_view_progressive(misc_items, my_seq)
+            if keep_lightbox:
+                _refresh_lightbox_view()
+            return
+
         # 매트릭스 뷰에서는 캐릭터가 단일 선택되어 있어도 전체 캐릭터 가로 비교가 가능하도록 처리
         effective_char_filter = g_state["char_filter"]
         filtered_poses, filtered_chars, flat_items = filter_gallery_matrix_by_section(
@@ -557,9 +713,11 @@ def render_gallery_page(
             g_state["section"],
             char_filter=effective_char_filter,
         )
+        if g_state["view_mode"] != "matrix":
+            flat_items = sort_gallery_items(flat_items, g_state["sort_mode"])
         g_state["flat_items"] = flat_items
         summary_label.set_text(
-            f"로스터: {g_state['roster']} | 선택: {char_opts.get(effective_char_filter, effective_char_filter)} | "
+            f"소스: {src} | 로스터: {roster_name} | 선택: {char_opts.get(effective_char_filter, effective_char_filter)} | "
             f"포즈 {len(filtered_poses)}종 | 에셋 {len(flat_items)}장"
         )
 
@@ -574,9 +732,11 @@ def render_gallery_page(
             _refresh_lightbox_view()
 
     def _append_grid_card(grid_el: Any, idx: int, item: dict[str, Any]) -> None:
+        src = g_state.get("source", "projects")
         ver = _version_for(item["rel_path"], item.get("mtime"))
-        img_url = html.escape(build_image_api_url(item["rel_path"], version=ver), quote=True)
+        img_url = html.escape(build_image_api_url(item["rel_path"], version=ver, source=src), quote=True)
         alt_txt = html.escape(str(item.get("filename", "")), quote=True)
+        is_new = bool(item.get("mtime") and (time.time() - float(item["mtime"]) <= 900))
         with grid_el:
             with ui.card().classes(
                 "bg-slate-900 border border-slate-800 hover:border-indigo-500 p-1.5 rounded-lg cursor-pointer transition"
@@ -585,15 +745,24 @@ def render_gallery_page(
                     f'<img src="{img_url}" alt="{alt_txt}" loading="lazy" decoding="async" '
                     f'style="width:100%;height:11rem;object-fit:cover;border-radius:0.375rem;background:#020617;display:block;" />'
                 )
-                with ui.row().classes("w-full items-center justify-between px-1 pt-1"):
-                    ui.label(f"{item['prefix']} #{item.get('code_str', '')}").classes(
-                        "text-[11px] font-mono text-indigo-300"
+                with ui.row().classes("w-full items-center justify-between px-1 pt-1 gap-1"):
+                    head_lbl = (
+                        f"{item['prefix']} #{item.get('code_str', '')}"
+                        if item.get("prefix")
+                        else str(item.get("category") or "misc")
                     )
-                    if item.get("has_origin"):
-                        ui.badge("원본", color="amber").classes("text-[9px] px-1")
-                ui.label(str(item.get("pose_label") or item.get("filename"))).classes(
-                    "text-[11px] text-slate-300 truncate px-1"
-                )
+                    ui.label(head_lbl).classes("text-[11px] font-mono text-indigo-300 truncate")
+                    with ui.row().classes("items-center gap-0.5"):
+                        if is_new:
+                            ui.badge("NEW", color="emerald").classes("text-[9px] px-1")
+                        if item.get("nsfw_required") is True:
+                            ui.badge("NSFW", color="rose").classes("text-[9px] px-1")
+                        if item.get("has_origin"):
+                            ui.badge("원본", color="amber").classes("text-[9px] px-1")
+                sub_lbl = str(item.get("pose_label") or item.get("filename"))
+                if item.get("seed") is not None:
+                    sub_lbl = f"{sub_lbl} · s:{item['seed']}"
+                ui.label(sub_lbl).classes("text-[11px] text-slate-300 truncate px-1")
 
     def _render_grid_view_progressive(flat_items: list[dict[str, Any]], seq: int) -> None:
         total = len(flat_items)
@@ -668,7 +837,10 @@ def render_gallery_page(
                         asset = (ch.get("assets_by_code") or {}).get(c_str)
                         if asset is not None:
                             ver = _version_for(asset["rel_path"], asset.get("mtime"))
-                            url = html.escape(build_image_api_url(asset["rel_path"], version=ver), quote=True)
+                            url = html.escape(
+                                build_image_api_url(asset["rel_path"], version=ver, source=g_state.get("source", "projects")),
+                                quote=True,
+                            )
                             flat_i = idx_by_rel.get(asset["rel_path"], -1)
                             cell = ui.element("div").classes(
                                 "w-28 h-36 rounded border border-slate-800 hover:border-indigo-400 cursor-pointer overflow-hidden"
@@ -727,4 +899,5 @@ __all__ = [
     "filter_gallery_matrix_by_section",
     "pick_default_character",
     "render_gallery_page",
+    "sort_gallery_items",
 ]

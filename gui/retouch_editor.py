@@ -181,27 +181,36 @@ RETOUCH_EDITOR_HTML: str = """
     </div>
     <div class="kiro-retouch-toolbar">
         <div class="kiro-retouch-group">
-            <button type="button" class="kiro-tool-btn warn" id="kiroBtnLoadOrigin" onclick="loadOriginToKiroCanvas()" title="무검열 원본(_origin)으로 캔버스를 초기화합니다">
-                🧹 원본 로드
+            <button type="button" class="kiro-tool-btn warn" id="kiroBtnLoadOrigin" onclick="loadOriginToKiroCanvas()" title="무검열 원본(_origin)으로 캔버스를 초기화해 기존 검열을 제거합니다">
+                🧹 검열 제거(원본 로드)
             </button>
-            <button type="button" class="kiro-tool-btn active" id="kiroBtnWhiteBrush" onclick="setKiroRetouchTool('white_brush')">
-                🖌️ 화이트
+            <button type="button" class="kiro-tool-btn active" id="kiroBtnWhiteBrush" onclick="setKiroRetouchTool('white_brush')" title="부드러운 페더링 화이트 브러시">
+                🖌️ 화이트(소프트)
             </button>
-            <button type="button" class="kiro-tool-btn" id="kiroBtnBlackBrush" onclick="setKiroRetouchTool('black_brush')">
-                🖤 블랙
+            <button type="button" class="kiro-tool-btn" id="kiroBtnSolidWhite" onclick="setKiroRetouchTool('solid_white')" title="노벨챗 검수용 100% 불투명 순백(#FFFFFF)">
+                ⬜ 순백(#FFFFFF)
+            </button>
+            <button type="button" class="kiro-tool-btn" id="kiroBtnBlackBrush" onclick="setKiroRetouchTool('black_brush')" title="노벨챗 검수용 100% 불투명 순흑(#000000)">
+                ⬛ 순흑(#000000)
             </button>
             <button type="button" class="kiro-tool-btn" id="kiroBtnEraser" onclick="setKiroRetouchTool('eraser')" title="드래그한 영역만 무검열 원본 픽셀로 복원합니다">
-                🩹 지우개
+                🩹 지우개(원본 복원)
+            </button>
+            <button type="button" class="kiro-tool-btn" id="kiroBtnShapeToggle" onclick="toggleKiroBrushShape()" title="원형 브러시 / 사각 드래그 박스 전환">
+                ● 원형
             </button>
             <button type="button" class="kiro-tool-btn" id="kiroBtnPan" onclick="setKiroRetouchTool('pan')" title="확대 상태에서 화면을 드래그 이동합니다">
                 ✋ 이동
+            </button>
+            <button type="button" class="kiro-tool-btn" id="kiroBtnCompare" onclick="toggleKiroCompareOrigin()" title="원본/편집 전후 비교 토글">
+                👁️ 비교
             </button>
             <button type="button" class="kiro-tool-btn" onclick="undoKiroRetouchStroke()">↩️ 취소</button>
             <button type="button" class="kiro-tool-btn" onclick="resetKiroRetouchCanvas()">🔄 리셋</button>
         </div>
         <div class="kiro-retouch-group">
             <span style="font-size:12px;color:#94a3b8;">브러시:</span>
-            <input type="range" id="kiroBrushSize" min="6" max="80" value="28" style="width:84px;" oninput="updateKiroBrushSize(this.value)" />
+            <input type="range" id="kiroBrushSize" min="4" max="120" value="28" style="width:84px;" oninput="updateKiroBrushSize(this.value)" />
             <span id="kiroBrushSizeVal" style="font-size:12px;color:#38bdf8;font-weight:700;min-width:24px;text-align:right;">28</span>
             <button type="button" class="kiro-tool-btn" onclick="adjustKiroRetouchZoom(-0.25)">➖</button>
             <span id="kiroZoomVal" style="font-size:11px;color:#cbd5e1;min-width:38px;text-align:center;">100%</span>
@@ -227,6 +236,7 @@ def build_retouch_editor_script(
     const state = {{
         isOpen: false,
         relPath: '',
+        source: 'projects',
         imageUrl: '',
         originUrl: '',
         initialImgObj: null,
@@ -237,13 +247,18 @@ def build_retouch_editor_script(
         isDrawing: false,
         isPanning: false,
         lastPos: null,
+        rectStart: null,
+        rectSnapshot: null,
         panStart: null,
         tool: 'white_brush',
+        brushShape: 'circle',
         brushRadius: 28,
         zoom: 1.0,
         panX: 0,
         panY: 0,
         undoStack: [],
+        compareActive: false,
+        compareBackup: null,
         saving: false
     }};
 
@@ -301,13 +316,20 @@ def build_retouch_editor_script(
         if (!ctx) return;
 
         ctx.save();
-        if (state.tool === 'white_brush' || state.tool === 'black_brush') {{
-            const rgb = state.tool === 'white_brush' ? '255, 255, 255' : '12, 12, 16';
+        if (state.tool === 'white_brush') {{
             const grad = ctx.createRadialGradient(x, y, r * 0.4, x, y, r);
-            grad.addColorStop(0, `rgba(${{rgb}}, 1.0)`);
-            grad.addColorStop(0.85, `rgba(${{rgb}}, 0.96)`);
-            grad.addColorStop(1, `rgba(${{rgb}}, 0.0)`);
+            grad.addColorStop(0, 'rgba(255, 255, 255, 1.0)');
+            grad.addColorStop(0.85, 'rgba(255, 255, 255, 0.96)');
+            grad.addColorStop(1, 'rgba(255, 255, 255, 0.0)');
             ctx.fillStyle = grad;
+            ctx.beginPath();
+            ctx.arc(x, y, r, 0, Math.PI * 2);
+            ctx.fill();
+        }} else if (state.tool === 'solid_white' || state.tool === 'black_brush') {{
+            // 100% 불투명 순백(#FFFFFF) / 순흑(#000000) 단색 브러시
+            ctx.globalAlpha = 1.0;
+            ctx.imageSmoothingEnabled = false;
+            ctx.fillStyle = state.tool === 'solid_white' ? '#FFFFFF' : '#000000';
             ctx.beginPath();
             ctx.arc(x, y, r, 0, Math.PI * 2);
             ctx.fill();
@@ -319,6 +341,39 @@ def build_retouch_editor_script(
                 ctx.clip();
                 ctx.drawImage(srcImg, 0, 0, state.canvas.width, state.canvas.height);
             }}
+        }}
+        ctx.restore();
+    }}
+
+    function drawRectRegion(x1, y1, x2, y2, isPreview) {{
+        const ctx = state.ctx;
+        if (!ctx || !state.canvas) return;
+        const rx = Math.round(Math.min(x1, x2));
+        const ry = Math.round(Math.min(y1, y2));
+        const rw = Math.max(4, Math.round(Math.abs(x2 - x1)));
+        const rh = Math.max(4, Math.round(Math.abs(y2 - y1)));
+        if (state.rectSnapshot) {{
+            ctx.putImageData(state.rectSnapshot, 0, 0);
+        }}
+        ctx.save();
+        if (isPreview) {{
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([6, 4]);
+            ctx.strokeRect(rx, ry, rw, rh);
+        }} else if (state.tool === 'eraser') {{
+            const srcImg = getEraserSource();
+            if (srcImg) {{
+                ctx.beginPath();
+                ctx.rect(rx, ry, rw, rh);
+                ctx.clip();
+                ctx.drawImage(srcImg, 0, 0, state.canvas.width, state.canvas.height);
+            }}
+        }} else {{
+            ctx.globalAlpha = 1.0;
+            ctx.imageSmoothingEnabled = false;
+            ctx.fillStyle = state.tool === 'black_brush' ? '#000000' : '#FFFFFF';
+            ctx.fillRect(rx, ry, rw, rh);
         }}
         ctx.restore();
     }}
@@ -359,6 +414,7 @@ def build_retouch_editor_script(
     function onPointerStart(e) {{
         if (!state.isOpen || state.saving) return;
         e.preventDefault();
+        if (state.compareActive) window.toggleKiroCompareOrigin();
         if (state.tool === 'pan') {{
             state.isPanning = true;
             const pt = getClientXY(e);
@@ -369,7 +425,12 @@ def build_retouch_editor_script(
         state.isDrawing = true;
         const pos = getCanvasCoords(e);
         state.lastPos = pos;
-        drawCircleAt(pos.x, pos.y);
+        if (state.brushShape === 'rect') {{
+            state.rectStart = pos;
+            state.rectSnapshot = state.ctx.getImageData(0, 0, state.canvas.width, state.canvas.height);
+        }} else {{
+            drawCircleAt(pos.x, pos.y);
+        }}
     }}
 
     function onPointerMove(e) {{
@@ -385,14 +446,26 @@ def build_retouch_editor_script(
         if (!state.isDrawing) return;
         e.preventDefault();
         const pos = getCanvasCoords(e);
-        drawSegment(state.lastPos, pos);
+        if (state.brushShape === 'rect' && state.rectStart) {{
+            drawRectRegion(state.rectStart.x, state.rectStart.y, pos.x, pos.y, true);
+        }} else {{
+            drawSegment(state.lastPos, pos);
+        }}
         state.lastPos = pos;
     }}
 
-    function onPointerEnd() {{
+    function onPointerEnd(e) {{
+        if (state.isDrawing && state.brushShape === 'rect' && state.rectStart) {{
+            const pos = (e && (e.clientX !== undefined || (e.changedTouches && e.changedTouches.length)))
+                ? getCanvasCoords(e.changedTouches ? e.changedTouches[0] : e)
+                : (state.lastPos || state.rectStart);
+            drawRectRegion(state.rectStart.x, state.rectStart.y, pos.x, pos.y, false);
+        }}
         state.isDrawing = false;
         state.isPanning = false;
         state.lastPos = null;
+        state.rectStart = null;
+        state.rectSnapshot = null;
         state.panStart = null;
     }}
 
@@ -416,12 +489,26 @@ def build_retouch_editor_script(
             e.preventDefault();
             window.adjustKiroRetouchZoom(e.deltaY < 0 ? 0.2 : -0.2);
         }}, {{ passive: false }});
+
+        window.addEventListener('keydown', function(e) {{
+            if (!state.isOpen) return;
+            if (e.key === 'Escape') {{
+                e.stopImmediatePropagation();
+                e.preventDefault();
+                window.closeKiroRetouchEditor();
+            }} else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {{
+                e.stopImmediatePropagation();
+                e.preventDefault();
+                window.undoKiroRetouchStroke();
+            }}
+        }}, true);
     }}
 
     window.setKiroRetouchTool = function(tool) {{
         state.tool = tool;
         const map = {{
             white_brush: 'kiroBtnWhiteBrush',
+            solid_white: 'kiroBtnSolidWhite',
             black_brush: 'kiroBtnBlackBrush',
             eraser: 'kiroBtnEraser',
             pan: 'kiroBtnPan'
@@ -431,6 +518,35 @@ def build_retouch_editor_script(
             if (el) el.classList.toggle('active', k === tool);
         }});
         if (state.canvas) state.canvas.classList.toggle('pan-mode', tool === 'pan');
+    }};
+
+    window.toggleKiroBrushShape = function() {{
+        state.brushShape = state.brushShape === 'circle' ? 'rect' : 'circle';
+        const btn = document.getElementById('kiroBtnShapeToggle');
+        if (btn) {{
+            btn.textContent = state.brushShape === 'rect' ? '▭ 사각' : '● 원형';
+            btn.classList.toggle('active', state.brushShape === 'rect');
+        }}
+    }};
+
+    window.toggleKiroCompareOrigin = function() {{
+        if (!state.ctx || !state.canvas) return;
+        const cmpSrc = getEraserSource();
+        if (!cmpSrc) return;
+        const btn = document.getElementById('kiroBtnCompare');
+        if (!state.compareActive) {{
+            state.compareBackup = state.ctx.getImageData(0, 0, state.canvas.width, state.canvas.height);
+            state.ctx.drawImage(cmpSrc, 0, 0, state.canvas.width, state.canvas.height);
+            state.compareActive = true;
+            if (btn) btn.classList.add('active');
+        }} else {{
+            if (state.compareBackup) {{
+                state.ctx.putImageData(state.compareBackup, 0, 0);
+            }}
+            state.compareBackup = null;
+            state.compareActive = false;
+            if (btn) btn.classList.remove('active');
+        }}
     }};
 
     window.updateKiroBrushSize = function(val) {{
@@ -474,17 +590,23 @@ def build_retouch_editor_script(
         notifyUser('무검열 원본(_origin)을 캔버스에 로드했습니다.', false);
     }};
 
-    window.openKiroRetouchEditor = function(relPath, title, hasOrigin) {{
+    window.openKiroRetouchEditor = function(relPath, title, hasOrigin, source) {{
         bindCanvasEvents();
         if (!state.canvas || !state.ctx) return;
         state.relPath = relPath;
-        state.imageUrl = '/api/image?path=' + encodeURIComponent(relPath);
-        state.originUrl = '/api/image?path=' + encodeURIComponent(relPath) + '&origin=1';
+        state.source = source || 'projects';
+        const srcQ = '&source=' + encodeURIComponent(state.source);
+        state.imageUrl = '/api/image?path=' + encodeURIComponent(relPath) + srcQ;
+        state.originUrl = '/api/image?path=' + encodeURIComponent(relPath) + '&origin=1' + srcQ;
         state.undoStack = [];
         state.originReady = false;
         state.originImgObj = null;
+        state.compareActive = false;
+        state.compareBackup = null;
+        const cmpBtn = document.getElementById('kiroBtnCompare');
+        if (cmpBtn) cmpBtn.classList.remove('active');
         window.resetKiroRetouchZoom();
-        window.setKiroRetouchTool('white_brush');
+        window.setKiroRetouchTool(state.source === 'dist' ? 'black_brush' : 'white_brush');
 
         const titleEl = document.getElementById('kiroRetouchTitle');
         if (titleEl) titleEl.textContent = '✏️ 리터치 · ' + (title || relPath);
@@ -539,11 +661,12 @@ def build_retouch_editor_script(
         const btn = document.getElementById('kiroBtnRetouchSave');
         if (btn) btn.disabled = true;
         try {{
+            if (state.compareActive) window.toggleKiroCompareOrigin();
             const dataUrl = state.canvas.toDataURL('image/png');
             const resp = await fetch('/api/retouch/save', {{
                 method: 'POST',
                 headers: buildKiroAuthHeaders({{ 'Content-Type': 'application/json' }}),
-                body: JSON.stringify({{ path: state.relPath, image_base64: dataUrl, quality: 95 }})
+                body: JSON.stringify({{ path: state.relPath, source: state.source, image_base64: dataUrl, quality: 95 }})
             }});
             const data = await resp.json();
             if (!resp.ok || !data.success) {{
